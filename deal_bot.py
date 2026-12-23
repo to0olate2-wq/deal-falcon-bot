@@ -462,7 +462,7 @@ def provider_specs(url):
     # and Amazon search pages carry prices in plain HTML anyway
     yield ("scrapingant", "https://api.scrapingant.com/v2/general",
            lambda k: {"x-api-key": k, "url": url, "browser": "false",
-                      "proxy_country": "ae"},
+                      "proxy_country": "AE"},
            None, "SCRAPINGANT_KEY", 1)
     # only reached if the cheap attempt found nothing, and capped per run
     if key_list("SCRAPINGANT_KEY") and BROWSER_BUDGET[0] > 0:
@@ -483,6 +483,22 @@ def any_key_set():
     return bool(keys_detected())
 
 
+def error_detail(r):
+    """The service's own explanation of a refusal, safe to log: run logs on a
+    public repository are public, so every key is blanked out first."""
+    try:
+        d = r.json()
+        d = d.get("detail", d) if isinstance(d, dict) else d
+        text = d if isinstance(d, str) else json.dumps(d)
+    except Exception:
+        text = r.text or ""
+    for env_name in KEY_NAMES:
+        for k in key_list(env_name):
+            text = text.replace(k, "***")
+    text = re.sub(r"https?://\S+", "", text)
+    return re.sub(r"\s+", " ", text).strip()[:160] or "no explanation given"
+
+
 def fetch_with_keys(env_name, name, endpoint, make_params, cost, timeout=180):
     """Try this provider's keys in turn. A key that is out of credits is set
     aside and the SAME request moves straight to the next key, so an empty
@@ -498,7 +514,7 @@ def fetch_with_keys(env_name, name, endpoint, make_params, cost, timeout=180):
             STATE["dead_keys"][key_id(key)] = time.time()
             KEY_STATUS[(provider, num)] = "out of credits"
             TRACE.append(f"{provider} key {num}: HTTP {r.status_code} - "
-                         "out of credits or invalid, switching key")
+                         + error_detail(r))
             continue
         if r.status_code in KEY_BUSY_CODES:
             TRACE.append(f"{provider} key {num}: busy, switching key")
@@ -596,7 +612,7 @@ def call_providers(url):
         if r is None:
             continue
         if r.status_code != 200:
-            TRACE.append(f"{name}: HTTP {r.status_code}")
+            TRACE.append(f"{name}: HTTP {r.status_code} - {error_detail(r)}")
             continue
         try:
             text = r.text
@@ -1022,6 +1038,29 @@ def rotate(terms, per_run, cursor):
 
 # ---------------------------------------------------------------- main
 
+def warn_if_blind():
+    """Tell the owner when a sweep could not read a single page. Without this
+    a dead key looks exactly like a quiet day. At most one message a day."""
+    if sum(KEY_USE.values()):
+        STATE.pop("blind_alert", None)
+        return
+    if IS_MANUAL_RUN:
+        return                      # a manual run already sends a full report
+    if time.time() - STATE.get("blind_alert", 0) < 23 * 3600:
+        return
+    counts = {}
+    for t in TRACE:
+        counts[t] = counts.get(t, 0) + 1
+    top = sorted(counts.items(), key=lambda x: -x[1])[:5]
+    if send_telegram(
+            "\u26A0\uFE0F <b>Deal Falcon is running but can't read Amazon.</b>\n"
+            "This sweep got 0 pages. What the service said:\n"
+            + ("\n".join(f"\u2022 {html.escape(k)} (x{v})" for k, v in top)
+               or "\u2022 every key is still resting after a refusal"),
+            to=CHAT_ID):
+        STATE["blind_alert"] = int(time.time())
+
+
 def main():
     read_commands()
 
@@ -1106,6 +1145,7 @@ def main():
     for k in [k for k, ts in STATE["seen"].items()
               if now_ts - ts > REMEMBER_DAYS * 86400]:
         del STATE["seen"][k]
+    warn_if_blind()
     save_state()
 
     if IS_MANUAL_RUN:
